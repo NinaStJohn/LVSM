@@ -234,8 +234,8 @@ class Images2LatentScene(nn.Module):
         debug_interval = debug_cfg.get("interval", 500)
         self._debug_step = getattr(self, "_debug_step", 0) + 1
         do_debug = debug_enabled and (self._debug_step % debug_interval == 0)
-        if do_debug:
-            from utils import debug_utils
+        # debug_utils is imported at module level; a local import here would make the
+        # name function-local and unbound whenever do_debug is False but do_scalars is True
         debug_out_dir = debug_cfg.get("out_dir", "./debug_out")
         # cheap scalar tier: logged far more often than the full tensor/PNG dump
         scalar_interval = debug_cfg.get("scalar_interval", 50)
