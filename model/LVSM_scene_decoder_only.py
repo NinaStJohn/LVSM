@@ -234,6 +234,10 @@ class Images2LatentScene(nn.Module):
         debug_interval = debug_cfg.get("interval", 500)
         self._debug_step = getattr(self, "_debug_step", 0) + 1
         do_debug = debug_enabled and (self._debug_step % debug_interval == 0)
+        # PNG dumps are the expensive part (VAE decodes + disk): own, sparser interval
+        image_interval = debug_cfg.get("image_interval", debug_interval)
+        do_images = do_debug and image_interval > 0 and (self._debug_step % image_interval == 0)
+        save_redundant = bool(debug_cfg.get("save_redundant_images", False))
         # debug_utils is imported at module level; a local import here would make the
         # name function-local and unbound whenever do_debug is False but do_scalars is True
         debug_out_dir = debug_cfg.get("out_dir", "./debug_out")
@@ -249,11 +253,12 @@ class Images2LatentScene(nn.Module):
         if do_debug:
             debug_utils.dump_tensor_state(
                 input.image_pixel, "01_input_pixel_raw", debug_out_dir,
-                step=self._debug_step, is_latent=False
+                step=self._debug_step, is_latent=False, save_png=do_images
             )
-            debug_utils.vae_roundtrip_test(
-                self.first_stage_model, target.image, debug_out_dir, step=self._debug_step
-            )
+            if do_images:
+                debug_utils.vae_roundtrip_test(
+                    self.first_stage_model, target.image, debug_out_dir, step=self._debug_step
+                )
 
 
 
@@ -275,11 +280,13 @@ class Images2LatentScene(nn.Module):
         if do_debug:
             debug_utils.dump_tensor_state(
                 target.image_latent, "02_target_latent_encoded", debug_out_dir,
-                step=self._debug_step, is_latent=True, vae=self.first_stage_model
+                step=self._debug_step, is_latent=True, vae=self.first_stage_model,
+                save_png=do_images and save_redundant
             )
             debug_utils.dump_tensor_state(
                 input.image, "02_input_latent_encoded", debug_out_dir,
-                step=self._debug_step, is_latent=True, vae=self.first_stage_model
+                step=self._debug_step, is_latent=True, vae=self.first_stage_model,
+                save_png=do_images and save_redundant
             )
 
         # recompute rays at latent resolution (H/4, W/4)
@@ -351,7 +358,8 @@ class Images2LatentScene(nn.Module):
         if do_debug:
             debug_utils.dump_tensor_state(
                 rendered_images_latent, "03_predicted_latent", debug_out_dir,
-                step=self._debug_step, is_latent=True, vae=self.first_stage_model
+                step=self._debug_step, is_latent=True, vae=self.first_stage_model,
+                save_png=do_images and save_redundant  # identical to 04_final_render
             )
         
         # get scales to match
@@ -366,7 +374,7 @@ class Images2LatentScene(nn.Module):
         if do_debug:
             debug_utils.dump_tensor_state(
                 rendered_images, "04_final_render", debug_out_dir,
-                step=self._debug_step, already_01=True
+                step=self._debug_step, already_01=True, save_png=do_images
             )
 
         if has_target_image:
@@ -376,15 +384,9 @@ class Images2LatentScene(nn.Module):
             if do_debug:
                 debug_utils.dump_tensor_state(
                     target_image_01, "04_target_image_01", debug_out_dir,
-                    step=self._debug_step, is_latent=False
-                )
-
-
-            if do_scalars:
-                debug_utils.log_scalar_metrics(
-                    rendered_images_latent, target.image_latent,
-                    rendered_images, target_image_01,
-                    debug_out_dir, step=self._debug_step
+                    step=self._debug_step, is_latent=False,
+                    already_01=True,  # was missing: image was rescaled twice -> white cast in the PNG only
+                    save_png=do_images
                 )
 
             loss_metrics = self.loss_latent_computer(
@@ -393,6 +395,22 @@ class Images2LatentScene(nn.Module):
                 rendered_images_latent,
                 target.image_latent
             )
+
+            if do_scalars:
+                # which target views are copies of an input view (same image index)?
+                is_copy = None
+                try:
+                    is_copy = (target.index[..., 0].unsqueeze(-1) == input.index[..., 0].unsqueeze(1)).any(-1)
+                except Exception:
+                    pass
+                debug_utils.log_scalar_metrics(
+                    rendered_images_latent, target.image_latent,
+                    rendered_images, target_image_01,
+                    debug_out_dir, step=self._debug_step,
+                    is_input_copy=is_copy,
+                    loss_dict=dict(loss_metrics.items()) if loss_metrics is not None else None,
+                    token_px=4 * self.config.model.target_pose_tokenizer.patch_size,
+                )
         else:
             loss_metrics = None
 

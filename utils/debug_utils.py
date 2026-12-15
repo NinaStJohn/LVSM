@@ -95,7 +95,8 @@ def _append_csv_row(log_path, row):
 
 
 @torch.no_grad()
-def log_scalar_metrics(pred_latent, target_latent, pred_img01, target_img01, out_dir, step=None):
+def log_scalar_metrics(pred_latent, target_latent, pred_img01, target_img01, out_dir, step=None,
+                       is_input_copy=None, loss_dict=None, token_px=8):
     """
     Cheap per-step scalars, one wide CSV row per call -> <out_dir>/debug_scalars.csv.
     Everything is computed on-GPU and pulled to CPU with a single sync.
@@ -103,13 +104,21 @@ def log_scalar_metrics(pred_latent, target_latent, pred_img01, target_img01, out
     Args:
         pred_latent / target_latent: [b, v, c, h, w] transformer output / VAE-encoded target
         pred_img01 / target_img01: [b, v, 3, H, W] decoded prediction / target, in [0, 1]
+        is_input_copy: optional bool [b, v]; True where a target view is also an input view
+        loss_dict: optional {name: scalar} of the loss terms for this batch
+        token_px: output-token size in pixels (4 * target patch size), for seam metrics
+
+    The first 11 + 2*C columns keep their original order; new columns are appended.
     """
     if not is_rank0():
         return
     os.makedirs(out_dir, exist_ok=True)
+    F = torch.nn.functional
 
     p, t = pred_latent.detach().float(), target_latent.detach().float()
     pi, ti = pred_img01.detach().float(), target_img01.detach().float()
+    b, v, c, h, w = p.shape
+    n = b * v
 
     # per-channel std over (b, v, h, w)
     ch_p = p.std(dim=(0, 1, 3, 4))
@@ -120,7 +129,7 @@ def log_scalar_metrics(pred_latent, target_latent, pred_img01, target_img01, out
         p.std(), t.std(), p.std() / t.std().clamp_min(1e-8),
         ((p - t) ** 2).mean(),
         (t ** 2).mean(),  # baseline: MSE of predicting all-zeros
-        torch.nn.functional.cosine_similarity(p.flatten(1), t.flatten(1), dim=1).mean(),
+        F.cosine_similarity(p.flatten(1), t.flatten(1), dim=1).mean(),
         10.0 * torch.log10(1.0 / mse_img.clamp_min(1e-10)),  # decoded PSNR
         (~torch.isfinite(p)).float().mean(),
         (~torch.isfinite(pi)).float().mean(),
@@ -132,16 +141,70 @@ def log_scalar_metrics(pred_latent, target_latent, pred_img01, target_img01, out
     cols = ["pred_std", "target_std", "std_ratio", "latent_mse", "latent_mse_zero_baseline",
             "latent_cosine", "decoded_psnr", "pred_latent_nonfinite_frac",
             "render_nonfinite_frac", "render_out_of_range_frac", "target_img_mean"]
-    n_ch = ch_p.numel()
-    cols += [f"pred_std_ch{i}" for i in range(n_ch)] + [f"target_std_ch{i}" for i in range(n_ch)]
+    cols += [f"pred_std_ch{i}" for i in range(c)] + [f"target_std_ch{i}" for i in range(c)]
+    vals = scalars + ch_vals
+
+    # ---- appended metrics -------------------------------------------------
+    named = {}
+    named["pred_mean"] = p.mean()
+    named["target_mean"] = t.mean()
+    named["latent_mse_over_baseline"] = ((p - t) ** 2).mean() / (t ** 2).mean().clamp_min(1e-12)
+    # best single rescale of the prediction: cos * sqrt(T/P) (1.0 = scale already optimal)
+    named["best_rescale_gain"] = scalars[5] * (t.pow(2).mean() / p.pow(2).mean().clamp_min(1e-12)).sqrt()
+    # collapse detector: how much do predictions differ between samples (per position, avg)?
+    named["pred_cross_sample_std"] = p.reshape(n, c, h, w).std(dim=0).mean()
+    named["target_cross_sample_std"] = t.reshape(n, c, h, w).std(dim=0).mean()
+    # image-space
+    pic = pi.clamp(0, 1)
+    named["decoded_psnr_clamped"] = 10.0 * torch.log10(1.0 / ((pic - ti) ** 2).mean().clamp_min(1e-10))
+    named["pred_img_mean"] = pic.mean()
+    named["pred_img_std"] = pic.std()
+    named["target_img_std"] = ti.std()
+    # sharpness (mean |horizontal diff|) and seam ratio at token boundaries
+    W = pi.shape[-1]
+    if W > token_px >= 2:
+        bmask = ((torch.arange(W - 1, device=pi.device) + 1) % token_px) == 0
+        for tag, img in (("pred", pic), ("target", ti)):
+            dx = (img[..., 1:] - img[..., :-1]).abs()
+            named[f"{tag}_sharp"] = dx.mean()
+            named[f"{tag}_seam_ratio"] = dx[..., bmask].mean() / dx[..., ~bmask].mean().clamp_min(1e-8)
+    # per-channel cosine and MSE of the latent
+    pf = p.permute(2, 0, 1, 3, 4).reshape(c, -1)
+    tf = t.permute(2, 0, 1, 3, 4).reshape(c, -1)
+    ch_cos = F.cosine_similarity(pf, tf, dim=1)
+    ch_mse = ((pf - tf) ** 2).mean(dim=1)
+    ch_tmean = tf.mean(dim=1)
+    # input copies vs genuinely new views
+    ps_mse = ((p - t) ** 2).reshape(n, -1).mean(1)
+    ps_psnr = 10.0 * torch.log10(1.0 / ((pic - ti) ** 2).reshape(n, -1).mean(1).clamp_min(1e-10))
+    nan = torch.tensor(float("nan"), device=p.device)
+    if is_input_copy is None:  # keep the column set stable
+        for k in ("n_input_copy", "latent_mse_copy", "decoded_psnr_copy", "latent_mse_new", "decoded_psnr_new"):
+            named[k] = nan
+    else:
+        m = is_input_copy.reshape(-1).to(p.device).bool()
+        named["n_input_copy"] = m.float().sum()
+        for tag, mk in (("copy", m), ("new", ~m)):
+            named[f"latent_mse_{tag}"] = ps_mse[mk].mean() if mk.any() else nan
+            named[f"decoded_psnr_{tag}"] = ps_psnr[mk].mean() if mk.any() else nan
+    # loss terms
+    if loss_dict:
+        for k, x in loss_dict.items():
+            named[f"loss_{k}"] = x.detach().float() if torch.is_tensor(x) else torch.tensor(float(x), device=p.device)
+
+    names = list(named.keys())
+    vals += torch.stack([x.reshape(()) for x in named.values()]).tolist()
+    cols += names
+    cols += [f"cos_ch{i}" for i in range(c)] + [f"mse_ch{i}" for i in range(c)] + [f"target_mean_ch{i}" for i in range(c)]
+    vals += torch.cat([ch_cos, ch_mse, ch_tmean]).tolist()
 
     path = os.path.join(out_dir, "debug_scalars.csv")
     new = not os.path.exists(path)
     with open(path, "a", newline="") as f:
-        w = csv.writer(f)
+        wr = csv.writer(f)
         if new:
-            w.writerow(["step"] + cols)
-        w.writerow([step] + [f"{x:.6g}" for x in scalars + ch_vals])
+            wr.writerow(["step"] + cols)
+        wr.writerow([step] + [f"{x:.6g}" for x in vals])
 
 
 def dump_tensor_state(
@@ -153,6 +216,7 @@ def dump_tensor_state(
     vae=None,
     max_items=4,
     already_01=False,
+    save_png=True,
 ):
     """
     Full debug dump: logs stats (via log_tensor_stats) AND saves a PNG visualization.
@@ -170,6 +234,7 @@ def dump_tensor_state(
         vae: required if is_latent=True; the frozen first_stage_model (AutoencoderKL)
         max_items: cap on how many images (flattened over batch*view) to save per call,
             to avoid flooding disk on large batches
+        save_png: if False only the stats line is logged (no VAE decode, no PNG)
     """
     if not is_rank0():
         return
@@ -178,6 +243,8 @@ def dump_tensor_state(
     log_path = os.path.join(out_dir, "debug_log.txt")
 
     log_tensor_stats(tensor, name, log_path=log_path, step=step)
+    if not save_png:
+        return
 
     t = tensor.detach()
 

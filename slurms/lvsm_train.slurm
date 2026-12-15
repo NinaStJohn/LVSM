@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=LVSMwAE33_re
+#SBATCH --job-name=LVSMwAE34_re
 #SBATCH --account=bjvg-delta-gpu
 #SBATCH --partition=gpuA100x4
 #SBATCH --nodes=1
@@ -11,7 +11,7 @@
 #SBATCH -o sout/%x-%j.out
 #SBATCH -e sout/%x-%j.err
 
-OUTDIR=/work/hdd/bjvg/nstjohn/LVSM/experiments/LVSMwAE33_re
+OUTDIR=/work/hdd/bjvg/nstjohn/LVSM/experiments/LVSMwAE34_re
 
 set -euo pipefail
 mkdir -p sout

@@ -145,6 +145,10 @@ dist.barrier()
 start_train_step = cur_train_step
 model.train()
 
+# --- train_metrics.csv: one row per wandb_log_every steps, aggregated since the previous row ---
+_tm_path = os.path.join(config.debug.out_dir if config.get("debug", None) and config.debug.get("out_dir", None) else config.output_dir, "train_metrics.csv")
+_tm = dict(gmax=0.0, gsum=0.0, gn=0, skipped=0, soft=0, nonfinite=0, tsum=0.0, tn=0)
+
 while cur_train_step <= total_train_steps:
     tic = time.time()
     cur_epoch = int(cur_train_step * (total_batch_size / grad_accum_steps) // len(dataset) )
@@ -185,6 +189,7 @@ while cur_train_step <= total_train_steps:
         # Skip optimizer step if loss is NaN or Inf
         if torch.isnan(ret_dict.loss_metrics.loss) or torch.isinf(ret_dict.loss_metrics.loss):
             print(f"NaN or Inf loss detected, skip this iteration")
+            _tm["nonfinite"] += 1
             skip_optimizer_step = True
             ret_dict.loss_metrics.loss.data = torch.zeros_like(ret_dict.loss_metrics.loss)
 
@@ -215,13 +220,18 @@ while cur_train_step <= total_train_steps:
             total_grad_norm = 0.0
             if config.training.grad_clip_norm > 0:
                 total_grad_norm = torch.nn.utils.clip_grad_norm_(optim_param_list, max_norm=config.training.grad_clip_norm).item()
+                _tm["gmax"] = max(_tm["gmax"], total_grad_norm)
+                _tm["gsum"] += total_grad_norm
+                _tm["gn"] += 1
 
                 if total_grad_norm > config.training.grad_clip_norm * 2.0:
                     print(f"WARNING: step {cur_train_step} grad norm too large {total_grad_norm} > {config.training.grad_clip_norm * 2.0}")
+                    _tm["soft"] += 1
 
                 allowed_gradnorm = config.training.grad_clip_norm * config.training.get("allowed_gradnorm_factor", 5)
                 if total_grad_norm > allowed_gradnorm:
                     skip_optimizer_step = True
+                    _tm["skipped"] += 1
                     print(f"WARNING: step {cur_train_step} grad norm too large {total_grad_norm} > {allowed_gradnorm}, skipping optimizer step")
 
                 # show grad norm in wandb if it's too large
@@ -279,6 +289,28 @@ while cur_train_step <= total_train_steps:
             (cur_train_step < 200 + start_train_step)
         ):
             print_rank0(f"step={cur_train_step} param_update={cur_param_update_step} lr={optimizer.param_groups[0]['lr']:.6f} grad_norm={total_grad_norm} | " + " | ".join(f"{k}={v:.6f}" for k, v in loss_dict.items()))
+
+        _tm["tsum"] += time.time() - tic
+        _tm["tn"] += 1
+        if cur_train_step % config.training.wandb_log_every == 0:
+            try:
+                os.makedirs(os.path.dirname(_tm_path), exist_ok=True)
+                _new = not os.path.exists(_tm_path)
+                _lk = list(loss_dict.keys())
+                with open(_tm_path, "a") as _f:
+                    if _new:
+                        _f.write(",".join(["step", "param_update", "lr", "grad_norm_max", "grad_norm_mean",
+                                           "n_soft_warn", "n_skipped", "n_nonfinite_loss", "iter_time"]
+                                          + [f"loss_{k}" for k in _lk]) + "\n")
+                    _f.write(",".join([str(cur_train_step), str(cur_param_update_step),
+                                       f"{optimizer.param_groups[0]['lr']:.8g}",
+                                       f"{_tm['gmax']:.6g}", f"{_tm['gsum'] / max(_tm['gn'], 1):.6g}",
+                                       str(_tm["soft"]), str(_tm["skipped"]), str(_tm["nonfinite"]),
+                                       f"{_tm['tsum'] / max(_tm['tn'], 1):.4f}"]
+                                      + [f"{loss_dict[k]:.6g}" for k in _lk]) + "\n")
+            except Exception as _e:  # logging must never kill training
+                print(f"train_metrics.csv write failed: {_e}")
+            _tm.update(gmax=0.0, gsum=0.0, gn=0, skipped=0, soft=0, nonfinite=0, tsum=0.0, tn=0)
 
         # save checkpoint
         if (cur_train_step % config.training.checkpoint_every == 0) or (cur_train_step == total_train_steps):
