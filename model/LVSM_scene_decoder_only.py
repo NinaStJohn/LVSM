@@ -132,6 +132,11 @@ class Images2LatentScene(nn.Module):
         for param in model.parameters():
             param.requires_grad = False
         self.first_stage_model = model
+        # AE35: regress the posterior mean instead of a fresh posterior sample (removes sampling noise)
+        self.latent_use_mean = bool(self.config.model.get("latent_use_mean", False))
+
+    def _z(self, posterior):
+        return posterior.mode() if self.latent_use_mean else posterior.sample()
 
 
     def train(self, mode=True):
@@ -265,15 +270,15 @@ class Images2LatentScene(nn.Module):
         # autoencode the images before processing
         with torch.no_grad():
             b, v, c, h, w = target.image.shape
-            target.image_latent = self.first_stage_model.encode(
+            target.image_latent = self._z(self.first_stage_model.encode(
                 target.image.reshape(b*v, c, h, w)
-            ).sample().reshape(b, v, 16, h//4, w//4)
+            )).reshape(b, v, 16, h//4, w//4)
 
             # Need to pass the target image through the encode
             bi, vi, ci, hi, wi = input.image.shape
-            input.image = self.first_stage_model.encode(
+            input.image = self._z(self.first_stage_model.encode(
                 input.image.reshape(bi*vi, ci, hi, wi)
-            ).sample().reshape(bi, vi, 16, hi//4, wi//4)
+            )).reshape(bi, vi, 16, hi//4, wi//4)
 
 
         # DEBUG: post-encode latents, decoded back to check round-trip at this stage
@@ -449,9 +454,9 @@ class Images2LatentScene(nn.Module):
 
         with torch.no_grad():
             b, v, c, h, w = input.image.shape
-            input.image = self.first_stage_model.encode(
+            input.image = self._z(self.first_stage_model.encode(
                 input.image.reshape(b*v, c, h, w)
-            ).sample().reshape(b, v, 16, h//4, w//4)
+            )).reshape(b, v, 16, h//4, w//4)
         lh, lw = h//4, w//4
         input.ray_o, input.ray_d = self.process_data.compute_rays(
             fxfycxcy=input.fxfycxcy, c2w=input.c2w,

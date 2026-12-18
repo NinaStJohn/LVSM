@@ -1,4 +1,4 @@
-output_dir: /work/hdd/bjvg/nstjohn/LVSM/experiments/LVSMwAE34_re
+output_dir: /work/hdd/bjvg/nstjohn/LVSM/experiments/LVSMwAE35_re
 
 model:
   class_name: model.LVSM_scene_decoder_only.Images2LatentScene
@@ -24,6 +24,7 @@ model:
     n_latent_vectors: 3072
 
 
+  latent_use_mean: true      # AE35: targets/inputs = posterior mean, not a sample
   first_stage_config:
     target: model.autoencoder_vae.AutoencoderKL
     params:
@@ -60,7 +61,7 @@ training:
   beta2: 0.95
   allowed_gradnorm_factor: 20
   scene_scale_factor: 1.35
-  checkpoint_dir: /work/hdd/bjvg/nstjohn/LVSM/experiments/LVSMwAE34_re/checkpoints
+  checkpoint_dir: /work/hdd/bjvg/nstjohn/LVSM/experiments/LVSMwAE35_re/checkpoints
   checkpoint_every: 500
   dataset_name: data.dataset_scene.Dataset
   dataset_path: /work/nvme/bdxf/re10k/test/full_list_delta.txt
